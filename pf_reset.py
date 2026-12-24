@@ -13,12 +13,11 @@ aşırı ısınmış veya elektrolit kokan bir pakette kullanmayın. Fiziksel
 arıza duruyorsa koruma yeniden devreye girer. Ayrıntı README.md içindedir.
 
 Komutlar:
-  python3 pf_reset.py                         # pyOCD, takılı prob
-  python3 pf_reset.py -u SERIAL               # pyOCD, seçilen prob UID
-  python3 pf_reset.py --probe jlink           # takılı SEGGER J-Link
-  python3 pf_reset.py --probe jlink -u 59401234
-  python3 pf_reset.py --probe atmel-ice       # herhangi bir Atmel-ICE
+  python3 pf_reset.py                         # V15, pyOCD, takılı prob
+  python3 pf_reset.py -u SERIAL
+  python3 pf_reset.py --probe atmel-ice
   python3 pf_reset.py inspect --probe atmel-ice
+  python3 pf_reset_gen5.py                    # Gen5 10S, latch 0x20000030
 """
 from __future__ import annotations
 
@@ -37,13 +36,28 @@ ATMEL_ICE_VID = 0x03EB
 ATMEL_ICE_PID = 0x2141
 SESSION_TIMEOUT_S = 40
 STATUS_ADDR = 0x00017E00
-MIRROR_ADDR = 0x20000028
-CLEARED_WORDS = (
-    (STATUS_ADDR, "pf flag"),
-    (MIRROR_ADDR + 0x08, "ram+08"),
-    (MIRROR_ADDR + 0x0C, "ram+0c"),
-    (MIRROR_ADDR + 0x20, "ram+20"),
-)
+PLATFORM_ADDR = 0x00017E14
+CHECKSUM_ADDR = 0x00017DFC
+V15_PF1 = 0x00010B08
+GEN5_PF1 = 0x00010B70
+MIRROR_V15 = 0x20000028
+MIRROR_GEN5 = 0x20000030
+SWD_FREQS = (2000, 5000, 10000)
+
+
+def family_mirror(family: str) -> int:
+    return MIRROR_GEN5 if family == "gen5" else MIRROR_V15
+
+
+def cleared_words(family: str) -> tuple[tuple[int, str], ...]:
+    mirror = family_mirror(family)
+    return (
+        (STATUS_ADDR, "pf flag"),
+        (mirror + 0x08, "ram+08"),
+        (mirror + 0x0C, "ram+0c"),
+        (mirror + 0x20, "ram+20"),
+    )
+
 
 _ATMEL_ICE_NAME = re.compile(r"atmel[\s_-]*ice", re.I)
 _PROBE_UID = re.compile(r"\b(J\d{6,}|[0-9A-Fa-f]{8,})\b")
@@ -178,7 +192,7 @@ def failure_hint(output: str) -> str:
 def execute(probe: Probe, commands: list[str], label: str) -> str:
     last = ""
     for under_reset in (False, True):
-        for frequency in (20000, 50000, 100000):
+        for frequency in SWD_FREQS:
             for attempt in range(1, 6):
                 print(
                     f"==== {label} {probe.description} f={frequency} "
@@ -201,53 +215,100 @@ def parse_word(output: str, address: int) -> int | None:
     return int(matches[-1], 16) if matches else None
 
 
-def report(output: str, heading: str) -> None:
-    print(f"\n{heading}")
-    for address, name in CLEARED_WORDS:
+def report(output: str, heading: str, family: str) -> None:
+    print(f"\n{heading}  ({family})")
+    platform = parse_word(output, PLATFORM_ADDR)
+    checksum = parse_word(output, CHECKSUM_ADDR)
+    shown_p = str(platform) if platform is not None else "????????"
+    shown_c = f"{checksum:08X}" if checksum is not None else "????????"
+    print(f"  platform {PLATFORM_ADDR:08X}: {shown_p}")
+    print(f"  checksum {CHECKSUM_ADDR:08X}: {shown_c}")
+    for address, name in cleared_words(family):
         value = parse_word(output, address)
         shown = f"{value:08X}" if value is not None else "????????"
         print(f"  {name:8} {address:08X}: {shown}")
 
 
-def read_commands() -> list[str]:
-    commands = ["halt"]
-    commands.extend(f"read32 0x{address:08X}" for address, _name in CLEARED_WORDS)
+def detect_family(output: str) -> str | None:
+    platform = parse_word(output, PLATFORM_ADDR)
+    if platform and platform // 1000 == 21700:
+        return "v15"
+    if platform and platform // 1000 == 18650:
+        return "gen5"
+    v15 = parse_word(output, V15_PF1)
+    gen5 = parse_word(output, GEN5_PF1)
+    if v15 in (0xBDFE2001, 0xBDFE2000):
+        return "v15"
+    if gen5 in (0xBDFE2001, 0xBDFE2000):
+        return "gen5"
+    return None
+
+
+def identity_commands() -> list[str]:
+    return [
+        "halt",
+        f"read32 0x{PLATFORM_ADDR:08X}",
+        f"read32 0x{CHECKSUM_ADDR:08X}",
+        f"read32 0x{V15_PF1:08X}",
+        f"read32 0x{GEN5_PF1:08X}",
+        f"read32 0x{STATUS_ADDR:08X}",
+    ]
+
+
+def read_commands(family: str) -> list[str]:
+    mirror = family_mirror(family)
+    commands = identity_commands()
+    commands.extend(f"read32 0x{address:08X}" for address, _name in cleared_words(family))
     commands.extend(
         [
-            f"read8 0x{MIRROR_ADDR:08X}",
-            f"read8 0x{MIRROR_ADDR + 1:08X}",
+            f"read8 0x{mirror:08X}",
+            f"read8 0x{mirror + 1:08X}",
         ]
     )
     return commands
 
 
-def reset_commands() -> list[str]:
+def reset_commands(family: str) -> list[str]:
+    mirror = family_mirror(family)
     commands = [
         "halt",
         f"write32 0x{STATUS_ADDR:08X} 0",
-        f"write8 0x{MIRROR_ADDR:08X} 0",
-        f"write8 0x{MIRROR_ADDR + 1:08X} 0",
-        f"write32 0x{MIRROR_ADDR + 0x08:08X} 0",
-        f"write32 0x{MIRROR_ADDR + 0x0C:08X} 0",
-        f"write32 0x{MIRROR_ADDR + 0x20:08X} 0",
+        f"write8 0x{mirror:08X} 0",
+        f"write8 0x{mirror + 1:08X} 0",
+        f"write32 0x{mirror + 0x08:08X} 0",
+        f"write32 0x{mirror + 0x0C:08X} 0",
+        f"write32 0x{mirror + 0x20:08X} 0",
     ]
-    commands.extend(f"read32 0x{address:08X}" for address, _name in CLEARED_WORDS)
+    commands.extend(identity_commands()[1:])
+    commands.extend(f"read32 0x{address:08X}" for address, _name in cleared_words(family))
     commands.append("reset")
     return commands
 
 
-def verified(output: str) -> bool:
+def verified(output: str, family: str) -> bool:
     if not connected(output):
         print("Oturum kurulamadı", file=sys.stderr)
         return False
     ok = True
-    for address, name in CLEARED_WORDS:
+    for address, name in cleared_words(family):
         actual = parse_word(output, address)
         if actual != 0:
             shown = f"{actual:08X}" if actual is not None else "????????"
             print(f"DOĞRULAMA HATASI {name} @{address:08X}: {shown}", file=sys.stderr)
             ok = False
     return ok
+
+
+def refuse_wrong_family(wanted: str, output: str) -> int | None:
+    found = detect_family(output)
+    if found is None or found == wanted:
+        return None
+    other = "pf_reset_gen5.py" if wanted == "v15" else "pf_reset.py"
+    print(
+        f"Bu paket {found.upper()}. Bu araç {wanted.upper()} içindir. {other} kullanın.",
+        file=sys.stderr,
+    )
+    return 4
 
 
 def run_pyocd(uid: str | None, frequency: int, commands: list[str], under_reset: bool) -> str:
@@ -559,7 +620,7 @@ def warn() -> None:
     )
 
 
-def main() -> int:
+def main(default_family: str = "v15") -> int:
     parser = argparse.ArgumentParser(
         description="Kayıtlı PF bayrağını temizler ve denetleyiciyi resetler. Hazırlayan: @dysonuzmanservis"
     )
@@ -586,31 +647,51 @@ def main() -> int:
         default="Cortex-M0",
         help="J-Link Commander aygıt adı (yalnızca Commander yolu)",
     )
+    parser.add_argument(
+        "--family",
+        choices=("v15", "gen5"),
+        default=default_family,
+        help="v15=7S latch 0x20000028, gen5=10S latch 0x20000030",
+    )
     args = parser.parse_args()
+    family = args.family
     warn()
+    print(f"Aile: {family.upper()}")
     probe = build_probe(args.probe, args.uid, args.device)
     print(f"Prob: {probe.description}")
 
+    ident = execute(probe, identity_commands(), "identify")
+    if not connected(ident):
+        print(ident[-4000:], file=sys.stderr)
+        print("Paket tanınamadı", file=sys.stderr)
+        return 3
+    refused = refuse_wrong_family(family, ident)
+    if refused is not None:
+        report(ident, "CANLI", family)
+        return refused
+
     if args.mode == "inspect":
-        output = execute(probe, read_commands(), "inspect")
+        output = execute(probe, read_commands(family), "inspect")
         if not connected(output):
             print(output[-4000:], file=sys.stderr)
             print("Okuma başarısız", file=sys.stderr)
             return 3
-        report(output, "CANLI")
+        report(output, "CANLI", family)
         return 0
 
-    output = execute(probe, reset_commands(), "reset")
-    report(output, "RESET SONRASI")
-    if not verified(output):
+    output = execute(probe, reset_commands(family), "reset")
+    report(output, "RESET SONRASI", family)
+    if not verified(output, family):
         print(output[-4000:], file=sys.stderr)
         return 5
     print(
-        f"\nTAMAM ({probe.description}). SWD kablosunu çıkarın, paketi güç döngüsüne alın "
-        "ve yeniden deneyin. Fiziksel arıza sürüyorsa koruma yine devreye girer."
+        f"\nTAMAM ({probe.description}, {family.upper()}). SWD kablosunu çıkarın, "
+        "paketi güç döngüsüne alın ve yeniden deneyin. "
+        "Fiziksel arıza sürüyorsa koruma yine devreye girer."
     )
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main("v15"))
+
